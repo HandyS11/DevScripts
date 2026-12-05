@@ -1,0 +1,47 @@
+{
+  "name": "Picsou",
+  "slug": "picsou",
+  "categories": [
+    23
+  ],
+  "date_created": "2026-12-05",
+  "type": "ct",
+  "updateable": true,
+  "privileged": false,
+  "interface_port": 8080,
+  "documentation": "https://github.com/Cloeille/picsou-finance#readme",
+  "website": "https://picsou.zoeille.fr/",
+  "repository": "https://github.com/Cloeille/picsou-finance",
+  "architectures": ["amd64"],
+  "platforms": ["pve"],
+  "logo": "https://cdn.jsdelivr.net/gh/Cloeille/picsou-finance@main/frontend/public/favicon.svg",
+  "description": "Picsou is a self-hosted personal finance dashboard that brings bank accounts, brokerage, crypto and real estate into one net worth view. It syncs French and European banks, tracks budgets, recurring payments and savings goals, and supports several household members.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "ct/picsou.sh",
+      "config_path": "/opt/picsou_data/.env",
+      "resources": {
+        "cpu": 4,
+        "ram": 6144,
+        "hdd": 8,
+        "os": "Debian",
+        "version": "13"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": null,
+    "password": null
+  },
+  "notes": [
+    {
+      "text": "Open http://<IP>:8080 to run the setup wizard, which creates the admin account.",
+      "type": "info"
+    },
+    {
+      "text": "BoursoBank, CIC, CMES, DEGIRO, Natixis and Sofidy sync in-process. Connectors that need a browser (Trade Republic, Revolut, BNP, Fortuneo, ...) are not installed.",
+      "type": "warning"
+    }
+  ]
+}
