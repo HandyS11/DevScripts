@@ -24,7 +24,7 @@
       "resources": {
         "cpu": 4,
         "ram": 6144,
-        "hdd": 8,
+        "hdd": 12,
         "os": "Debian",
         "version": "13"
       }
@@ -38,10 +38,6 @@
     {
       "text": "Open http://<IP>:8080 to run the setup wizard, which creates the admin account.",
       "type": "info"
-    },
-    {
-      "text": "BoursoBank, CIC, CMES, DEGIRO, Natixis and Sofidy sync in-process. Connectors that need a browser (Trade Republic, Revolut, BNP, Fortuneo, ...) are not installed.",
-      "type": "warning"
     }
   ]
 }

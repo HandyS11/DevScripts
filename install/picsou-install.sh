@@ -14,13 +14,16 @@ network_check
 update_os
 
 msg_info "Installing Dependencies"
-$STD apt install -y build-essential
+$STD apt install -y \
+  build-essential \
+  xvfb
 msg_ok "Installed Dependencies"
 
 PG_VERSION="16" setup_postgresql
 PG_DB_NAME="picsou" PG_DB_USER="picsou" setup_postgresql_db
 RUST_PROFILE="minimal" setup_rust
 NODE_VERSION="24" NODE_MODULE="bun" setup_nodejs
+PYTHON_VERSION="3.12" setup_uv
 fetch_and_deploy_gh_release "picsou" "Cloeille/picsou-finance" "tarball"
 
 msg_info "Building Picsou"
@@ -33,8 +36,18 @@ cp target/release/picsou /opt/picsou/picsou
 rm -rf /opt/picsou/backend-rs/target /opt/picsou/frontend/node_modules
 msg_ok "Built Picsou"
 
+msg_info "Setting up Bank Sidecars"
+$STD uv venv --clear --python 3.12 /opt/picsou-sidecars/chromium
+$STD uv venv --clear --python 3.12 /opt/picsou-sidecars/camoufox
+$STD uv pip install --python /opt/picsou-sidecars/chromium/bin/python -r /opt/picsou/services/base/requirements.txt -r /opt/picsou/services/base/requirements-chromium.txt
+$STD uv pip install --python /opt/picsou-sidecars/camoufox/bin/python -r /opt/picsou/services/base/requirements.txt -r /opt/picsou/services/base/targets/camoufox/requirements.txt
+PLAYWRIGHT_BROWSERS_PATH=/opt/picsou-sidecars/ms-playwright $STD /opt/picsou-sidecars/chromium/bin/playwright install --with-deps --only-shell chromium
+$STD /opt/picsou-sidecars/camoufox/bin/playwright install-deps firefox
+XDG_CACHE_HOME=/opt/picsou-sidecars/cache $STD /opt/picsou-sidecars/camoufox/bin/python /opt/picsou/services/base/pin_camoufox.py
+msg_ok "Set up Bank Sidecars"
+
 msg_info "Configuring Picsou"
-mkdir -p /opt/picsou_data/keys
+mkdir -p /opt/picsou_data/{keys,revolut-profiles}
 cat <<EOF >/opt/picsou_data/.env
 SPRING_PROFILES_ACTIVE=prod
 SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:5432/picsou
@@ -44,13 +57,49 @@ PICSOU_SECRETS_DIR=/opt/picsou_data/.secrets
 ENABLEBANKING_PRIVATE_KEY_PATH=/opt/picsou_data/keys/enablebanking-private.pem
 SPA_LOCATION=/opt/picsou/frontend/dist
 APP_NATIVE_SIDECARS=true
+APP_SIDECAR_API_KEY=$(openssl rand -hex 32)
 APP_STARTUP_SYNC_ENABLED=false
 APP_VERSION=$(cat ~/.picsou)
 EOF
 chmod 600 /opt/picsou_data/.env
 msg_ok "Configured Picsou"
 
-msg_info "Creating Service"
+msg_info "Creating Services"
+while IFS=$'\t' read -r name var _ url; do
+  [[ -f /opt/picsou/services/${name}/Dockerfile ]] || continue
+  base=$(sed -n 's/^ARG SIDECAR_BASE=picsou-sidecar-//p' /opt/picsou/services/${name}/Dockerfile)
+  [[ "$base" == "python" ]] && continue
+  launcher=""
+  [[ "$base" == "camoufox" ]] && launcher="/bin/sh /opt/picsou/services/base/entrypoint.sh "
+  cat <<EOF >/etc/systemd/system/picsou-${name}.service
+[Unit]
+Description=Picsou ${name} sidecar
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/picsou/services/${name}
+EnvironmentFile=/opt/picsou_data/.env
+Environment=PYTHONPATH=/opt/picsou/services/base
+Environment=PICSOU_SIDECAR_BASE=sidecar-${base}
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/picsou-sidecars/ms-playwright
+Environment=XDG_CACHE_HOME=/opt/picsou-sidecars/cache
+Environment=REVOLUT_PROFILES_DIR=/opt/picsou_data/revolut-profiles
+Environment=XVFB_DISPLAY=:${url##*:}
+Environment=XVFB_SCREEN=$(sed -n 's/.*XVFB_SCREEN=\([0-9x]*\).*/\1/p' /opt/picsou/services/${name}/Dockerfile)
+ExecStart=${launcher}/opt/picsou-sidecars/${base}/bin/uvicorn main:app --host 127.0.0.1 --port ${url##*:} --timeout-keep-alive 65
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sed -i "/^${var}=/d" /opt/picsou_data/.env
+  cat <<EOF >>/opt/picsou_data/.env
+${var}=http://127.0.0.1:${url##*:}
+EOF
+done </opt/picsou/backend-rs/src/sidecars.tsv
+systemctl enable -q --now /etc/systemd/system/picsou-*-auth.service
 cat <<EOF >/etc/systemd/system/picsou.service
 [Unit]
 Description=Picsou
@@ -69,7 +118,7 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 systemctl enable -q --now picsou
-msg_ok "Created Service"
+msg_ok "Created Services"
 
 motd_ssh
 customize
