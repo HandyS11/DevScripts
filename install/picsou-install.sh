@@ -13,9 +13,17 @@ setting_up_container
 network_check
 update_os
 
+download_gpg_key "https://packages.mozilla.org/apt/repo-signing-key.gpg" "/etc/apt/keyrings/packages.mozilla.org.gpg"
+verify_gpg_fingerprint "/etc/apt/keyrings/packages.mozilla.org.gpg" "35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3"
+setup_deb822_repo "mozilla" "/etc/apt/keyrings/packages.mozilla.org.gpg" "https://packages.mozilla.org/apt" "mozilla" "main"
+
 msg_info "Installing Dependencies"
 $STD apt install -y \
   build-essential \
+  firefox \
+  fonts-dejavu \
+  fonts-liberation \
+  tigervnc-standalone-server \
   xvfb
 msg_ok "Installed Dependencies"
 
@@ -39,15 +47,19 @@ msg_ok "Built Picsou"
 msg_info "Setting up Bank Sidecars"
 $STD uv venv --clear --python 3.12 /opt/picsou-sidecars/chromium
 $STD uv venv --clear --python 3.12 /opt/picsou-sidecars/camoufox
+$STD uv venv --clear --python 3.12 /opt/picsou-sidecars/python
 $STD uv pip install --python /opt/picsou-sidecars/chromium/bin/python -r /opt/picsou/services/base/requirements.txt -r /opt/picsou/services/base/requirements-chromium.txt
 $STD uv pip install --python /opt/picsou-sidecars/camoufox/bin/python -r /opt/picsou/services/base/requirements.txt -r /opt/picsou/services/base/targets/camoufox/requirements.txt
+$STD uv pip install --python /opt/picsou-sidecars/python/bin/python -r /opt/picsou/services/base/requirements.txt -r /opt/picsou/services/amex-auth/requirements.txt
 PLAYWRIGHT_BROWSERS_PATH=/opt/picsou-sidecars/ms-playwright $STD /opt/picsou-sidecars/chromium/bin/playwright install --with-deps --only-shell chromium
 $STD /opt/picsou-sidecars/camoufox/bin/playwright install-deps firefox
 XDG_CACHE_HOME=/opt/picsou-sidecars/cache $STD /opt/picsou-sidecars/camoufox/bin/python /opt/picsou/services/base/pin_camoufox.py
+mkdir -p /etc/firefox/policies
+cp /opt/picsou/services/amex-auth/firefox-policies.json /etc/firefox/policies/policies.json
 msg_ok "Set up Bank Sidecars"
 
 msg_info "Configuring Picsou"
-mkdir -p /opt/picsou_data/{keys,revolut-profiles}
+mkdir -p /opt/picsou_data/{keys,revolut-profiles,amex-profiles}
 cat <<EOF >/opt/picsou_data/.env
 SPRING_PROFILES_ACTIVE=prod
 SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:5432/picsou
@@ -68,7 +80,7 @@ msg_info "Creating Services"
 while IFS=$'\t' read -r name var _ url; do
   [[ -f /opt/picsou/services/${name}/Dockerfile ]] || continue
   base=$(sed -n 's/^ARG SIDECAR_BASE=picsou-sidecar-//p' /opt/picsou/services/${name}/Dockerfile)
-  [[ "$base" == "python" ]] && continue
+  [[ "$base" == "python" && "$name" != "amex-auth" ]] && continue
   launcher=""
   [[ "$base" == "camoufox" ]] && launcher="/bin/sh /opt/picsou/services/base/entrypoint.sh "
   cat <<EOF >/etc/systemd/system/picsou-${name}.service
@@ -85,6 +97,7 @@ Environment=PICSOU_SIDECAR_BASE=sidecar-${base}
 Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/picsou-sidecars/ms-playwright
 Environment=XDG_CACHE_HOME=/opt/picsou-sidecars/cache
 Environment=REVOLUT_PROFILES_DIR=/opt/picsou_data/revolut-profiles
+Environment=AMEX_PROFILES_DIR=/opt/picsou_data/amex-profiles
 Environment=XVFB_DISPLAY=:${url##*:}
 Environment=XVFB_SCREEN=$(sed -n 's/.*XVFB_SCREEN=\([0-9x]*\).*/\1/p' /opt/picsou/services/${name}/Dockerfile)
 ExecStart=${launcher}/opt/picsou-sidecars/${base}/bin/uvicorn main:app --host 127.0.0.1 --port ${url##*:} --timeout-keep-alive 65
