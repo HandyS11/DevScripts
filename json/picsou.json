@@ -22,9 +22,9 @@
       "script": "ct/picsou.sh",
       "config_path": "/opt/picsou_data/.env",
       "resources": {
-        "cpu": 4,
-        "ram": 6144,
-        "hdd": 12,
+        "cpu": 2,
+        "ram": 5120,
+        "hdd": 10,
         "os": "Debian",
         "version": "13"
       }
@@ -37,6 +37,10 @@
   "notes": [
     {
       "text": "Open http://<IP>:8080 to run the setup wizard, which creates the admin account.",
+      "type": "info"
+    },
+    {
+      "text": "Each bank connector runs as its own service. Disable the ones you don't use with systemctl disable --now picsou-<bank>-auth; updates keep them off.",
       "type": "info"
     }
   ]

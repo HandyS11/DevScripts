@@ -10,9 +10,9 @@ source "$_cs_boot" 2>/dev/null || source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_
 
 APP="Picsou"
 var_tags="${var_tags:-finance;budget}"
-var_cpu="${var_cpu:-4}"
-var_ram="${var_ram:-6144}"
-var_disk="${var_disk:-12}"
+var_cpu="${var_cpu:-2}"
+var_ram="${var_ram:-5120}"
+var_disk="${var_disk:-10}"
 var_os="${var_os:-debian}"
 var_version="${var_version:-13}"
 #var_arm64="${var_arm64:-no}" # unset = ask the user; set yes/no only when verified
@@ -35,7 +35,7 @@ function update_script() {
 
   if check_for_gh_release "picsou" "Cloeille/picsou-finance"; then
     msg_info "Stopping Picsou"
-    systemctl stop picsou 'picsou-*-auth'
+    systemctl stop picsou 'picsou-*-auth.service'
     msg_ok "Stopped Picsou"
 
     CLEAN_INSTALL=1 fetch_and_deploy_gh_release "picsou" "Cloeille/picsou-finance" "tarball"
@@ -62,12 +62,14 @@ function update_script() {
     PLAYWRIGHT_BROWSERS_PATH=/opt/picsou-sidecars/ms-playwright $STD /opt/picsou-sidecars/chromium/bin/playwright install --with-deps --only-shell chromium
     $STD /opt/picsou-sidecars/camoufox/bin/playwright install-deps firefox
     XDG_CACHE_HOME=/opt/picsou-sidecars/cache $STD /opt/picsou-sidecars/camoufox/bin/python /opt/picsou/services/base/pin_camoufox.py
+    new_sidecars=()
     while IFS=$'\t' read -r name var _ url; do
       [[ -f /opt/picsou/services/${name}/Dockerfile ]] || continue
       base=$(sed -n 's/^ARG SIDECAR_BASE=picsou-sidecar-//p' /opt/picsou/services/${name}/Dockerfile)
       [[ "$base" == "python" ]] && continue
       launcher=""
       [[ "$base" == "camoufox" ]] && launcher="/bin/sh /opt/picsou/services/base/entrypoint.sh "
+      [[ -f /etc/systemd/system/picsou-${name}.service ]] || new_sidecars+=("picsou-${name}.service")
       cat <<EOF >/etc/systemd/system/picsou-${name}.service
 [Unit]
 Description=Picsou ${name} sidecar
@@ -97,7 +99,14 @@ ${var}=http://127.0.0.1:${url##*:}
 EOF
     done </opt/picsou/backend-rs/src/sidecars.tsv
     systemctl daemon-reload
-    systemctl enable -q --now /etc/systemd/system/picsou-*-auth.service
+    if ((${#new_sidecars[@]})); then
+      systemctl enable -q "${new_sidecars[@]}"
+    fi
+    for unit in /etc/systemd/system/picsou-*-auth.service; do
+      if systemctl is-enabled -q "${unit##*/}"; then
+        systemctl start "${unit##*/}"
+      fi
+    done
     msg_ok "Updated Bank Sidecars"
 
     msg_info "Starting Picsou"
