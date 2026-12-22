@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
 # Copyright (c) 2021-2026 community-scripts ORG
-# License: MIT
-# https://github.com/community-scripts/ProxmoxVE/raw/main/LICENSE
+# Author: Chris Moriarty
+# License: MIT | https://github.com/community-scripts/DevScripts/raw/main/LICENSE
 
 set -Eeuo pipefail
 
@@ -201,7 +201,7 @@ enable_passthrough() {
   device_ids=$(echo "$lspci_output" | grep -Ei "vga|3d|display|audio" \
     | grep -i -e 'nvidia' -e 'AMD/ATI' \
     | sed -n 's/.*\[\([0-9a-fA-F]*:[0-9a-fA-F]*\)\].*/\1/p' \
-    | paste -sd ',' -)
+    | paste -sd ',' - || true)
 
   if [[ -n "$device_ids" ]]; then
     msg_ok "Detected GPU PCI IDs: ${BL}${device_ids}${CL}"

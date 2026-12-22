@@ -2,7 +2,7 @@
 
 # Copyright (c) 2021-2026 community-scripts ORG
 # Author: MickLesk (CanbiZ)
-# License: MIT | https://github.com/community-scripts/ProxmoxVE/raw/main/LICENSE
+# License: MIT | https://github.com/community-scripts/DevScripts/raw/main/LICENSE
 
 set -uo pipefail
 
@@ -171,7 +171,9 @@ guest_run() {
   local kind="${1%%:*}" id="${1#*:}" t="$2" script="$3"
   shift 3
   if [[ "$kind" == "ct" ]]; then
-    timeout "$t" pct exec "$id" -- sh -c "$script" sh "$@" 2>/dev/null
+    # pct exec would hand this shell's environment (proxy, TMPDIR) to the guest
+    timeout "$t" pct exec "$id" -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C \
+      sh -c "$script" sh "$@" 2>/dev/null
   else
     qm guest exec "$id" --timeout "$t" -- sh -c "$script" sh "$@" 2>/dev/null | perl -MJSON -e '
       local $/; my $d = eval { decode_json(<STDIN>) } || {};
@@ -692,6 +694,7 @@ check_listeners() {
 read -r -d '' GUEST_PROBE <<'EOF'
 awk -F: '$2==""{print "EMPTY:"$1} $1=="root"{print "ROOT:" (($2 ~ /^[!*]/) ? "locked" : "set")}' /etc/shadow 2>/dev/null
 echo "OS:$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"')"
+command -v chpasswd >/dev/null 2>&1 && echo "PW:chpasswd"
 if command -v sshd >/dev/null 2>&1; then
   (sshd -G 2>/dev/null || sshd -T 2>/dev/null) | awk '$1=="permitrootlogin"||$1=="passwordauthentication"{print "SSH:"$1":"$2}'
   (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -q ':22 ' && echo "SSH:listening:yes"
@@ -745,7 +748,7 @@ EOF
 read -r -d '' GUEST_UU_APPLY <<'EOF'
 only=/etc/apt/apt.conf.d/51community-scripts-security-only
 auto=/etc/apt/apt.conf.d/52community-scripts-auto-upgrades
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 if [ "$1" = "undo" ]; then
   rm -f "$only" "$auto"
   if [ "$2" = "purge" ]; then
@@ -756,10 +759,15 @@ if [ "$1" = "undo" ]; then
 fi
 new=no
 if ! command -v unattended-upgrade >/dev/null 2>&1; then
-  apt-get install -y unattended-upgrades >/dev/null 2>&1 || {
+  log="$(apt-get install -y unattended-upgrades 2>&1)" || {
     apt-get update >/dev/null 2>&1
-    apt-get install -y unattended-upgrades >/dev/null 2>&1
-  } || exit 2
+    log="$(apt-get install -y unattended-upgrades 2>&1)"
+  } || {
+    why="$(printf '%s\n' "$log" | sed -n 's/^E: //p' | head -n 1)"
+    [ -n "$why" ] || why="$(printf '%s\n' "$log" | grep . | tail -n 1)"
+    echo "ERR:${why:-apt-get gave no reason}"
+    exit 2
+  }
   new=yes
 fi
 if [ "$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"')" = "debian" ]; then
@@ -778,7 +786,11 @@ APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 CONF
 systemctl enable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
-apt-config dump 2>/dev/null | grep -q '^APT::Periodic::Unattended-Upgrade "1"' || exit 3
+if ! apt-config dump 2>/dev/null | grep -q '^APT::Periodic::Unattended-Upgrade "1"'; then
+  rm -f "$only" "$auto"
+  [ "$new" = yes ] && apt-get purge -y unattended-upgrades >/dev/null 2>&1
+  exit 3
+fi
 echo "NEW:$new"
 EOF
 
@@ -840,9 +852,14 @@ inspect_guest() {
   out="$(guest_run "$key" 60 "$GUEST_PROBE")"
   [[ -n "$out" ]] || return 1
   empty="$(sed -n 's/^EMPTY://p' <<<"$out" | paste -sd, | sed 's/,/, /g')"
-  if [[ -n "$empty" ]]; then
+  if [[ -n "$empty" ]] && grep -qx 'OS:haos' <<<"$out"; then
+    bydesign+=("$label")
+  elif [[ -n "$empty" ]]; then
     emptypw+=("${label}: ${empty}")
-    grep -qx 'EMPTY:root' <<<"$out" && GUEST_EMPTY_ROOT+=("$key")
+    # qm guest passwd needs chpasswd inside the VM
+    if grep -qx 'EMPTY:root' <<<"$out" && { [[ "$key" == ct:* ]] || grep -qx 'PW:chpasswd' <<<"$out"; }; then
+      GUEST_EMPTY_ROOT+=("$key")
+    fi
   fi
   if grep -qx 'ROOT:set' <<<"$out" && grep -qx 'SSH:permitrootlogin:yes' <<<"$out" &&
     grep -qx 'SSH:passwordauthentication:yes' <<<"$out" && grep -qx 'SSH:listening:yes' <<<"$out" &&
@@ -871,7 +888,7 @@ inspect_guest() {
 
 check_guests() {
   local conf id name label main status key m n_ct=0 n_vm=0 vm_skipped=0 total=0 shared=0 apt_guests=0 net=""
-  local priv=() privnest=() loose=() mounts=() emptypw=() sshpw=() sshpw_nokey=() secupd=() stale=() noauto=()
+  local priv=() privnest=() loose=() mounts=() emptypw=() bydesign=() sshpw=() sshpw_nokey=() secupd=() stale=() noauto=()
   local -A ct_status=() vm_status=()
   GUEST_EMPTY_ROOT=()
   CT_STOPPED=()
@@ -938,6 +955,8 @@ check_guests() {
   elif ((${#emptypw[@]} > 0)); then
     finding crit Guests "Guests with an empty password, which every login inside accepts: $(join_list "${emptypw[@]}")" \
       "Inside the guest: passwd <name>, or passwd -l <name> to lock the account."
+  elif ((${#bydesign[@]} > 0)); then
+    finding ok Guests "No account in the guests looked into has an empty password, apart from root in $(join_list "${bydesign[@]}"): Home Assistant OS ships it that way, and only the VM's console gets there"
   elif ((n_ct + n_vm > 0)); then
     finding ok Guests "No account in the guests looked into has an empty password"
   fi
@@ -1097,7 +1116,7 @@ fix_guest_rootpw() {
     if qm guest passwd "${g#vm:}" root; then
       closed+=("$(guest_name "$g")")
     else
-      msg_error "$(guest_name "$g"): the password was not set"
+      msg_error "$(guest_name "$g"): the password was not set. Set it inside the guest: passwd root"
     fi
   done
   ((${#closed[@]} > 0)) && APPLIED+=("Empty root password closed in $(join_list "${closed[@]}")")
@@ -1137,7 +1156,7 @@ undo_guest_ssh() {
 }
 
 fix_guest_uu() {
-  local g items=() choice out done_list=()
+  local g items=() choice out rc why done_list=()
   ask "GUESTS: AUTOMATIC SECURITY UPDATES" "Found: security updates are installed only by hand in $(count "${#GUEST_UU_FIX[@]}" "Debian or Ubuntu guest").\n\nChange: installs the package unattended-upgrades inside the guests you tick next and switches on the daily run. On Debian only the security archive is used, on Ubuntu the distribution's own default (security). Other package sources, such as Docker's or an app's own, are never touched.\n\nGood to know: this covers the operating system of the guest. Apps installed by a script from source or as a release file still need their own update. Nothing reboots by itself.\n\nChoose guests?" || return 0
   for g in "${GUEST_UU_FIX[@]}"; do items+=("$g" "$(guest_name "$g")" ON); done
   choice="$(whiptail --backtitle "$BACKTITLE" --title "GUESTS: AUTOMATIC SECURITY UPDATES" --checklist \
@@ -1147,14 +1166,18 @@ fix_guest_uu() {
     g="${g//\"/}"
     msg_info "Setting up $(guest_name "$g")"
     out="$(guest_run "$g" 600 "$GUEST_UU_APPLY")"
-    case $? in
-    0)
+    rc=$?
+    why="$(sed -n 's/^ERR://p' <<<"$out" | head -n 1 | tr -d '[:cntrl:]\\')"
+    # pct exec itself exits 2 as well, for a container that is gone
+    case "${rc}:${why:+apt}" in
+    0:*)
       state_add "guest-uu|${g}"
       [[ "$out" == *NEW:yes* ]] && state_add "guest-uu-pkg|${g}"
       done_list+=("$(guest_name "$g")")
       ;;
-    2) msg_error "$(guest_name "$g"): could not install unattended-upgrades (no network or broken package sources?)" ;;
-    *) msg_error "$(guest_name "$g"): the daily run did not switch on; nothing was left behind" ;;
+    2:apt) msg_error "$(guest_name "$g"): unattended-upgrades could not be installed. apt says: ${why}" ;;
+    3:*) msg_error "$(guest_name "$g"): the daily run did not switch on; nothing was left behind" ;;
+    *) msg_error "$(guest_name "$g") did not answer (stopped, or busy for more than 10 minutes?)" ;;
     esac
   done
   ((${#done_list[@]} > 0)) && APPLIED+=("Automatic security updates in $(join_list "${done_list[@]}")")
@@ -1447,15 +1470,34 @@ undo_pveproxy() {
   msg_ok "Web interface: answers every address again"
 }
 
+# The firewall lets corosync through by itself, but not Ceph
+ceph_needs_rule() {
+  [[ -e /etc/pve/ceph.conf ]] || ss -Hltn 2>/dev/null | grep -Eq ':(3300|6789)[[:space:]]' || return 1
+  ! grep -Eqis '^IN[[:space:]]+(Ceph\(ACCEPT\)|ACCEPT[[:space:]].*-dport[[:space:]]+[0-9:,]*(3300|6789))' /etc/pve/firewall/cluster.fw /etc/pve/nodes/*/host.fw
+}
+
 fix_firewall() {
-  local extra others="" guests="" scope="this host" entry default_extra="" outside=""
+  local extra others="" guests="" scope="this host" entry default_extra="" outside="" net nets between=""
   ((NODE_COUNT > 1)) && scope="all ${NODE_COUNT} nodes of the cluster"
   ((${#OTHER_LISTENERS[@]} > 0)) && others="\n\nNo longer reachable until you add a rule for them: $(join_list "${OTHER_LISTENERS[@]}")."
   ((${#GUESTS_OWN_FW[@]} > 0)) && guests="\n\nGuests $(join_list "${GUESTS_OWN_FW[@]}") have their own firewall switched on and are filtered from then on."
   ask "PROXMOX FIREWALL" "Found: the Proxmox firewall is switched off for the whole datacenter.\n\nChange: switches it on for ${scope} (Datacenter > Firewall > Options). The host then accepts only the web interface, SSH, consoles and migration from ${LOCALNET:-the local network}, from addresses in the 'management' IP set, and cluster traffic. Everything else to the host is dropped.${others}${guests}\n\nGuests without their own firewall are not filtered.\n\nSafety net: if you do not confirm within $((REVERT_AFTER / 60)) minutes that you still reach the host, the firewall switches off again by itself.\n\nSwitch it on?" || return 0
+  if ceph_needs_rule; then
+    nets="$(sed -n -E 's/^[[:space:]]*(public|cluster)[_ ]network[[:space:]]*=//p' /etc/pve/ceph.conf 2>/dev/null | tr -d ' \t' | tr ',' '\n' | sort -u | paste -sd, | sed 's/,/, /g')"
+    ask "CEPH NEEDS ITS OWN RULE" "Ceph is set up in this cluster, and the Proxmox firewall has no rule for it by itself. None was found in the datacenter or node rules.\n\nWithout one the firewall drops new Ceph connections between the nodes. Running connections stay, so all looks fine at first and the storage fails later, when a Ceph service or a node restarts.\n\nAdd the rule first: Datacenter > Firewall > Add, Direction in, Action ACCEPT, Macro Ceph, Source your Ceph networks${nets:+ (${nets})}. Then run this tool again.\n\nSwitch the firewall on anyway? Only if your rules already let Ceph through in a way this tool did not recognise, for example by accepting everything from the Ceph network." || return 0
+  fi
   if client_outside_localnet; then
     default_extra="$CLIENT_IP"
     outside="\n\nYou are connected from ${CLIENT_IP}, which is outside that network."
+  fi
+  while read -r net; do
+    [[ -n "$net" ]] || continue
+    ip4_in_cidr "${net%/*}" "${LOCALNET:-0.0.0.0/32}" && continue
+    between+="${between:+,}${net}"
+  done < <(sed -n -E 's/^(migration|replication):.*network=([^,[:space:]]+).*/\2/p' /etc/pve/datacenter.cfg 2>/dev/null | sort -u)
+  if [[ -n "$between" ]]; then
+    default_extra+="${default_extra:+,}${between}"
+    outside+="\n\nMigration and replication between the nodes run over ${between//,/, }. That is not the local network, so it has to be in the list."
   fi
   while true; do
     extra="$(input "MANAGEMENT ADDRESSES" "More addresses or networks that must reach the web interface and SSH, comma separated: a VPN network, another VLAN. ${LOCALNET:-The local network} is included already.${outside}\n\nLeave empty for none." "$default_extra")" || return 0
