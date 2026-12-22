@@ -76,10 +76,11 @@ function update_script() {
     mkdir -p /etc/firefox/policies /opt/picsou_data/amex-profiles
     cp /opt/picsou/services/amex-auth/firefox-policies.json /etc/firefox/policies/policies.json
     new_sidecars=()
+    native=$(sed -n '/^pub const NATIVE_SIDECAR_SERVICES/,/^];/s/^ *"\(.*\)",$/\1/p' /opt/picsou/backend-rs/src/config.rs)
     while IFS=$'\t' read -r name var _ url; do
       [[ -f /opt/picsou/services/${name}/Dockerfile ]] || continue
       base=$(sed -n 's/^ARG SIDECAR_BASE=picsou-sidecar-//p' /opt/picsou/services/${name}/Dockerfile)
-      [[ "$base" == "python" && "$name" != "amex-auth" ]] && continue
+      grep -qx "$name" <<<"$native" && continue
       launcher=""
       [[ "$base" == "camoufox" ]] && launcher="/bin/sh /opt/picsou/services/base/entrypoint.sh "
       [[ -f /etc/systemd/system/picsou-${name}.service ]] || new_sidecars+=("picsou-${name}.service")
